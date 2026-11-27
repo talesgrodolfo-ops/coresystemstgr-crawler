@@ -1,5 +1,49 @@
+import { filterChangedItems, itemKey } from './dedupe-items.js'
 import type { Store } from './store-interface.js'
-import type { ApiToken, CrawlRun, CrawlTarget } from './types.js'
+import { defaultCrawlSchedule } from './crawl-schedule.js'
+import type {
+  ApiToken,
+  CrawlRun,
+  CrawlSchedule,
+  CrawlTarget,
+  N8nIntegrationConfig,
+  RateLimitConfig,
+  TelegramPending,
+} from './types.js'
+
+const N8N_KEYS = {
+  webhookUrl: 'n8n_webhook_url',
+  conversationContactId: 'n8n_conversation_contact_id',
+} as const
+
+const RATE_KEYS = {
+  perTarget: 'rate_limit_per_target',
+  global: 'rate_limit_global',
+} as const
+
+const SCHEDULE_KEYS = {
+  intervalMinutes: 'crawl_interval_minutes',
+  lastRunAt: 'crawl_last_run_at',
+  pausedUntil: 'crawl_paused_until',
+  antibotBlockActive: 'crawl_antibot_active',
+  lastAntibotAlertAt: 'crawl_antibot_last_alert_at',
+} as const
+
+async function readSetting(db: D1Database, key: string) {
+  const row = await db.prepare('SELECT value FROM app_settings WHERE key = ?').bind(key).first()
+  return row ? String((row as Record<string, unknown>).value) : ''
+}
+
+async function writeSetting(db: D1Database, key: string, value: string) {
+  const now = new Date().toISOString()
+  await db
+    .prepare(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    )
+    .bind(key, value, now)
+    .run()
+}
 
 function hashToken(token: string) {
   const data = new TextEncoder().encode(token)
@@ -23,6 +67,27 @@ function rowToTarget(row: Record<string, unknown>): CrawlTarget {
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
   }
+}
+
+async function getLatestItemValues(db: D1Database, targetId: string) {
+  const { results } = await db
+    .prepare(
+      `SELECT ci.page_url, ci.field_name, ci.field_value
+       FROM crawl_items ci
+       INNER JOIN crawl_runs cr ON cr.id = ci.run_id
+       WHERE cr.target_id = ?
+       ORDER BY cr.created_at DESC, ci.id DESC`
+    )
+    .bind(targetId)
+    .all()
+
+  const map = new Map<string, string>()
+  for (const row of results ?? []) {
+    const r = row as Record<string, unknown>
+    const key = itemKey(String(r.page_url), String(r.field_name))
+    if (!map.has(key)) map.set(key, String(r.field_value))
+  }
+  return map
 }
 
 export function createD1Store(db: D1Database): Store {
@@ -64,15 +129,41 @@ export function createD1Store(db: D1Database): Store {
     async deleteTarget(id) {
       await db.prepare('DELETE FROM targets WHERE id = ?').bind(id).run()
     },
+    async getLatestItemValues(targetId) {
+      return getLatestItemValues(db, targetId)
+    },
     async addSuccess(run, items) {
-      await db.prepare(
-        `INSERT INTO crawl_runs (id,target_id,target_name,url,status,items_count,duration_ms,error_message,created_at)
+      const latest = await getLatestItemValues(db, run.target_id)
+      const { items: changed, skipped } = filterChangedItems(items, latest)
+
+      if (!changed.length) {
+        return { saved: false, itemsSaved: 0, itemsSkipped: skipped }
+      }
+
+      await db
+        .prepare(
+          `INSERT INTO crawl_runs (id,target_id,target_name,url,status,items_count,duration_ms,error_message,created_at)
          VALUES (?,?,?,?,?,?,?,?,?)`
-      ).bind(run.id, run.target_id, run.target_name, run.url, run.status, run.items_count, run.duration_ms, run.error_message, run.created_at).run()
+        )
+        .bind(
+          run.id,
+          run.target_id,
+          run.target_name,
+          run.url,
+          run.status,
+          changed.length,
+          run.duration_ms,
+          run.error_message,
+          run.created_at
+        )
+        .run()
+
       const stmt = db.prepare('INSERT INTO crawl_items (run_id,page_url,field_name,field_value) VALUES (?,?,?,?)')
-      for (const item of items) {
+      for (const item of changed) {
         await stmt.bind(run.id, item.pageUrl, item.name, item.value).run()
       }
+
+      return { saved: true, itemsSaved: changed.length, itemsSkipped: skipped }
     },
     async addFailure(failure) {
       await db.prepare(
@@ -208,6 +299,132 @@ export function createD1Store(db: D1Database): Store {
         created_at: String(found.created_at),
         last_used_at: new Date().toISOString(),
       }
+    },
+    async getN8nIntegration() {
+      const [webhookUrl, conversationContactId] = await Promise.all([
+        readSetting(db, N8N_KEYS.webhookUrl),
+        readSetting(db, N8N_KEYS.conversationContactId),
+      ])
+      return { webhookUrl, conversationContactId }
+    },
+    async setN8nIntegration(config: N8nIntegrationConfig) {
+      await Promise.all([
+        writeSetting(db, N8N_KEYS.webhookUrl, config.webhookUrl),
+        writeSetting(db, N8N_KEYS.conversationContactId, config.conversationContactId),
+      ])
+      return config
+    },
+    async getRateLimitConfig() {
+      const [perTarget, global] = await Promise.all([
+        readSetting(db, RATE_KEYS.perTarget),
+        readSetting(db, RATE_KEYS.global),
+      ])
+      return {
+        perTargetPerHour: Number(perTarget) || 3,
+        globalPerHour: Number(global) || 10,
+      }
+    },
+    async setRateLimitConfig(config: RateLimitConfig) {
+      await Promise.all([
+        writeSetting(db, RATE_KEYS.perTarget, String(config.perTargetPerHour)),
+        writeSetting(db, RATE_KEYS.global, String(config.globalPerHour)),
+      ])
+      return config
+    },
+    async getCrawlSchedule() {
+      const defaults = defaultCrawlSchedule()
+      const [interval, lastRunAt, pausedUntil, antibotActive, lastAlert] = await Promise.all([
+        readSetting(db, SCHEDULE_KEYS.intervalMinutes),
+        readSetting(db, SCHEDULE_KEYS.lastRunAt),
+        readSetting(db, SCHEDULE_KEYS.pausedUntil),
+        readSetting(db, SCHEDULE_KEYS.antibotBlockActive),
+        readSetting(db, SCHEDULE_KEYS.lastAntibotAlertAt),
+      ])
+      return {
+        intervalMinutes: Number(interval) || defaults.intervalMinutes,
+        lastRunAt: lastRunAt || null,
+        pausedUntil: pausedUntil || null,
+        antibotBlockActive: antibotActive === '1',
+        lastAntibotAlertAt: lastAlert || null,
+      } satisfies CrawlSchedule
+    },
+    async setCrawlSchedule(schedule: Partial<CrawlSchedule>) {
+      const current = await this.getCrawlSchedule()
+      const next: CrawlSchedule = { ...current, ...schedule }
+      await Promise.all([
+        writeSetting(db, SCHEDULE_KEYS.intervalMinutes, String(next.intervalMinutes)),
+        writeSetting(db, SCHEDULE_KEYS.lastRunAt, next.lastRunAt ?? ''),
+        writeSetting(db, SCHEDULE_KEYS.pausedUntil, next.pausedUntil ?? ''),
+        writeSetting(db, SCHEDULE_KEYS.antibotBlockActive, next.antibotBlockActive ? '1' : '0'),
+        writeSetting(db, SCHEDULE_KEYS.lastAntibotAlertAt, next.lastAntibotAlertAt ?? ''),
+      ])
+      return next
+    },
+    async countRateLimitEvents(bucket, windowMs) {
+      const since = new Date(Date.now() - windowMs).toISOString()
+      const row = await db
+        .prepare('SELECT COUNT(*) as c FROM rate_limit_events WHERE bucket = ? AND created_at >= ?')
+        .bind(bucket, since)
+        .first()
+      return Number((row as Record<string, unknown> | null)?.c ?? 0)
+    },
+    async addRateLimitEvent(bucket) {
+      await db
+        .prepare('INSERT INTO rate_limit_events (bucket, created_at) VALUES (?, ?)')
+        .bind(bucket, new Date().toISOString())
+        .run()
+    },
+    async createTelegramPending(pending: TelegramPending) {
+      await db
+        .prepare(
+          `INSERT INTO telegram_pending (id, chat_id, target_id, failure_id, target_name, error_message, status, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          pending.id,
+          pending.chat_id,
+          pending.target_id,
+          pending.failure_id,
+          pending.target_name,
+          pending.error_message,
+          pending.status,
+          pending.created_at,
+          pending.expires_at
+        )
+        .run()
+    },
+    async getLatestTelegramPending(chatId) {
+      const now = new Date().toISOString()
+      const row = await db
+        .prepare(
+          `SELECT * FROM telegram_pending
+           WHERE chat_id = ? AND status = 'waiting' AND expires_at > ?
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .bind(chatId, now)
+        .first()
+      if (!row) return null
+      const r = row as Record<string, unknown>
+      return {
+        id: String(r.id),
+        chat_id: String(r.chat_id),
+        target_id: String(r.target_id),
+        failure_id: String(r.failure_id),
+        target_name: String(r.target_name),
+        error_message: String(r.error_message),
+        status: r.status as TelegramPending['status'],
+        created_at: String(r.created_at),
+        expires_at: String(r.expires_at),
+      }
+    },
+    async resolveTelegramPending(chatId, targetId, failureId) {
+      await db
+        .prepare(
+          `UPDATE telegram_pending SET status = 'resolved'
+           WHERE chat_id = ? AND target_id = ? AND failure_id = ? AND status = 'waiting'`
+        )
+        .bind(chatId, targetId, failureId)
+        .run()
     },
   }
 }

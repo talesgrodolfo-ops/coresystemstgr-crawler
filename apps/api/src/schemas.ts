@@ -45,6 +45,16 @@ export const crawlFailureSchema = z.object({
   htmlSnippet: z.string().optional(),
 })
 
+export const n8nIntegrationSchema = z.object({
+  webhookUrl: z.string().url().or(z.literal('')),
+  conversationContactId: z.string().max(200).default(''),
+})
+
+export const rateLimitConfigSchema = z.object({
+  perTargetPerHour: z.number().int().min(1).max(100).default(3),
+  globalPerHour: z.number().int().min(1).max(500).default(10),
+})
+
 export const createTokenSchema = z.object({
   name: z.string().min(1),
   scopes: z

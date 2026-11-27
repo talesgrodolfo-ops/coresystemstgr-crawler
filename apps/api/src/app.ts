@@ -8,11 +8,17 @@ import {
   crawlSuccessSchema,
   crawlTargetSchema,
   createTokenSchema,
+  n8nIntegrationSchema,
+  rateLimitConfigSchema,
 } from './schemas.js'
 import { chatRequestSchema, handleChat } from './chat.js'
+import { autocorrectRequestSchema, getAutocorrectStatus, runAutocorrect } from './autocorrect.js'
+import { runScheduledCrawls } from './crawler-run.js'
+import { sendN8nFailureWebhook, sendN8nTestWebhook } from './n8n.js'
+import { handleTelegramWebhook } from './telegram.js'
 import type { Store } from './store-interface.js'
 
-export type WorkerBindings = AppEnv & { DB: D1Database }
+export type WorkerBindings = AppEnv & { DB: D1Database; AI?: Ai }
 
 export function createApp(getStore: (c?: { env?: WorkerBindings }) => Store) {
   const app = new Hono<{ Bindings: WorkerBindings }>()
@@ -36,11 +42,34 @@ export function createApp(getStore: (c?: { env?: WorkerBindings }) => Store) {
 
   app.get('/api/health', (c) => c.json({ ok: true, service: 'coresystemstgr-crawler-api', runtime: c.env?.DB ? 'cloudflare' : 'node' }))
 
+  app.post('/api/cron/run', async (c) => {
+    if (!c.env?.DB) return c.json({ error: 'Cron só roda no Worker Cloudflare' }, 400)
+    const env = getEnv(c)
+    const secret = c.req.header('x-cron-secret')
+    if (env.CRON_SECRET && secret !== env.CRON_SECRET) {
+      return c.json({ error: 'Unauthorized' }, 401)
+    }
+    const force = c.req.query('force') === '1'
+    const result = await runScheduledCrawls(c.env, { force })
+    return c.json({ ok: true, ...result })
+  })
+
+  app.post('/api/webhooks/telegram/:secret', async (c) => {
+    const env = getEnv(c)
+    const expected = env.TELEGRAM_WEBHOOK_SECRET
+    if (!expected || c.req.param('secret') !== expected) {
+      return c.json({ error: 'Unauthorized' }, 401)
+    }
+    const update = await c.req.json()
+    const result = await handleTelegramWebhook(getStore(c), env, update, c.env.AI)
+    return c.json({ ok: true, ...result })
+  })
+
   app.post('/api/crawls/success', async (c) => {
     if (!checkWorkerKey(c)) return c.json({ error: 'Unauthorized' }, 401)
     const store = getStore(c)
     const body = crawlSuccessSchema.parse(await c.req.json())
-    await store.addSuccess({
+    const saved = await store.addSuccess({
       id: body.runId,
       target_id: body.targetId,
       target_name: body.targetName,
@@ -51,7 +80,7 @@ export function createApp(getStore: (c?: { env?: WorkerBindings }) => Store) {
       error_message: null,
       created_at: new Date().toISOString(),
     }, body.items)
-    return c.json({ ok: true, runId: body.runId })
+    return c.json({ ok: true, runId: body.runId, ...saved })
   })
 
   app.post('/api/crawls/failure', async (c) => {
@@ -70,15 +99,9 @@ export function createApp(getStore: (c?: { env?: WorkerBindings }) => Store) {
       html_snippet: body.htmlSnippet ?? null,
       created_at: new Date().toISOString(),
     })
-    const webhook = getEnv(c).N8N_FAILURE_WEBHOOK
-    if (webhook && body.htmlSnippet) {
-      void fetch(webhook, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ event: 'crawler.failure', ...body, htmlPreview: body.htmlSnippet.slice(0, 8000) }),
-      }).catch(() => {})
-    }
-    return c.json({ ok: true, failureId: body.failureId })
+    const env = getEnv(c)
+    const n8n = await sendN8nFailureWebhook(store, env, body)
+    return c.json({ ok: true, failureId: body.failureId, n8n })
   })
 
   const admin = new Hono<{ Bindings: WorkerBindings }>()
@@ -126,10 +149,25 @@ export function createApp(getStore: (c?: { env?: WorkerBindings }) => Store) {
     await getStore(c).revokeToken(c.req.param('id'))
     return c.json({ ok: true })
   })
+  admin.get('/integrations/n8n', async (c) => c.json({ integration: await getStore(c).getN8nIntegration() }))
+  admin.put('/integrations/n8n', async (c) => {
+    const body = n8nIntegrationSchema.parse(await c.req.json())
+    const integration = await getStore(c).setN8nIntegration(body)
+    return c.json({ integration })
+  })
+  admin.post('/integrations/n8n/test', async (c) => {
+    const result = await sendN8nTestWebhook(getStore(c), getEnv(c))
+    return c.json({ result })
+  })
+  admin.get('/integrations/rate-limit', async (c) => c.json({ config: await getStore(c).getRateLimitConfig() }))
+  admin.put('/integrations/rate-limit', async (c) => {
+    const body = rateLimitConfigSchema.parse(await c.req.json())
+    return c.json({ config: await getStore(c).setRateLimitConfig(body) })
+  })
   admin.get('/agent-docs', (c) => c.json(AGENT_DOCS))
   admin.post('/chat', async (c) => {
     const body = chatRequestSchema.parse(await c.req.json())
-    const result = await handleChat(getStore(c), getEnv(c), body)
+    const result = await handleChat(getStore(c), getEnv(c), body, c.env.AI)
     return c.json(result)
   })
 
@@ -160,6 +198,15 @@ export function createApp(getStore: (c?: { env?: WorkerBindings }) => Store) {
   agent.get('/runs', async (c) => c.json({ runs: await getStore(c).getRuns(Number(c.req.query('limit') ?? 20), c.req.query('targetId') ?? undefined) }))
   agent.get('/runs/:runId/items', async (c) => c.json({ items: await getStore(c).getItems(c.req.param('runId')) }))
   agent.get('/failures', async (c) => c.json({ failures: await getStore(c).getFailures(Number(c.req.query('limit') ?? 20)) }))
+  agent.get('/autocorrect/:id/status', async (c) =>
+    c.json(await getAutocorrectStatus(getStore(c), c.req.param('id')))
+  )
+  agent.post('/autocorrect/:id', (c, next) => requireAuth(getStore(c), 'token', 'write')(c, next), async (c) => {
+    const body = autocorrectRequestSchema.parse(await c.req.json().catch(() => ({})))
+    const result = await runAutocorrect(getStore(c), getEnv(c), c.req.param('id'), body, c.env.AI)
+    if (!result.ok) return c.json(result, result.error?.startsWith('rate_limit') ? 429 : 400)
+    return c.json(result)
+  })
 
   app.route('/api/agent', agent)
 
@@ -173,6 +220,15 @@ export function createApp(getStore: (c?: { env?: WorkerBindings }) => Store) {
       return c.json({ targets: [target] })
     }
     return c.json({ targets: await store.getTargets(true) })
+  })
+
+  app.get('/api/worker/latest-items', async (c) => {
+    if (!checkWorkerKey(c)) return c.json({ error: 'Unauthorized' }, 401)
+    const targetId = c.req.query('targetId')
+    if (!targetId) return c.json({ error: 'targetId required' }, 400)
+    const store = getStore(c)
+    const values = await store.getLatestItemValues(targetId)
+    return c.json({ targetId, values: Object.fromEntries(values) })
   })
 
   return app

@@ -61,10 +61,45 @@ export type ApiToken = {
   last_used_at: string | null
 }
 
+export type N8nIntegrationConfig = {
+  webhookUrl: string
+  conversationContactId: string
+}
+
+export type RateLimitConfig = {
+  perTargetPerHour: number
+  globalPerHour: number
+}
+
+export type CrawlSchedule = {
+  intervalMinutes: number
+  lastRunAt: string | null
+  pausedUntil: string | null
+  antibotBlockActive: boolean
+  lastAntibotAlertAt: string | null
+}
+
+export type TelegramPending = {
+  id: string
+  chat_id: string
+  target_id: string
+  failure_id: string
+  target_name: string
+  error_message: string
+  status: 'waiting' | 'resolved' | 'expired'
+  created_at: string
+  expires_at: string
+}
+
 export type StoreData = {
   targets: CrawlTarget[]
   runs: CrawlRun[]
   items: CrawlItem[]
   failures: CrawlFailure[]
   tokens: ApiToken[]
+  n8n?: N8nIntegrationConfig
+  rateLimit?: RateLimitConfig
+  rateLimitEvents?: { bucket: string; created_at: string }[]
+  telegramPending?: TelegramPending[]
+  crawlSchedule?: CrawlSchedule
 }

@@ -2,84 +2,30 @@ import { config } from 'dotenv'
 import { randomUUID } from 'node:crypto'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import * as cheerio from 'cheerio'
-import { extractAll, extractAllSafe } from './extract.js'
+import { collectNewItems } from './collect.js'
+import { fetchLatestItemValues } from './fetch-latest.js'
 import { fetchTargets } from './fetch-targets.js'
-import { notifyApiFailure, notifyApiSuccess, notifyN8nFailure } from './notify.js'
-import type { CrawlTarget, ExtractedItem } from './types.js'
-import { extractLinks, shouldStop } from './urls.js'
+import { notifyApiFailure, notifyApiSuccess } from './notify.js'
+import type { CrawlTarget } from './types.js'
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 config({ path: resolve(rootDir, '.env') })
 
 async function fetchHtml(url: string): Promise<string> {
   const res = await fetch(url, {
-    headers: {
-      'User-Agent': 'CoreSystemsTGR-Crawler/1.0',
-      Accept: 'text/html',
-    },
+    headers: { 'User-Agent': 'CoreSystemsTGR-Crawler/1.0', Accept: 'text/html' },
   })
   if (!res.ok) throw new Error(`HTTP ${res.status} em ${url}`)
   return res.text()
 }
 
-function collectPages(target: CrawlTarget): string[] {
-  if (target.crawl_mode === 'single') return [target.url]
-  return []
-}
-
-async function crawlFollowLinks(target: CrawlTarget): Promise<{ pages: string[]; items: ExtractedItem[] }> {
-  const queue: { url: string; depth: number }[] = [{ url: target.url, depth: 0 }]
-  const visited = new Set<string>()
-  const pages: string[] = []
-  const items: ExtractedItem[] = []
-
-  while (queue.length && pages.length < target.max_pages) {
-    const current = queue.shift()!
-    if (visited.has(current.url) || shouldStop(current.url, target)) continue
-    visited.add(current.url)
-
-    const html = await fetchHtml(current.url)
-    pages.push(current.url)
-
-    const $ = cheerio.load(html)
-    const extracted = extractAllSafe($, target.fields)
-    if (!extracted.length) continue
-    for (const row of extracted) {
-      items.push({ pageUrl: current.url, name: row.name, value: row.value })
-    }
-
-    if (current.depth < target.max_depth) {
-      for (const link of extractLinks(html, current.url, target)) {
-        if (!visited.has(link)) queue.push({ url: link, depth: current.depth + 1 })
-      }
-    }
-  }
-
-  return { pages, items }
-}
-
 async function crawlTarget(target: CrawlTarget) {
   const started = Date.now()
-  console.log(`\n→ ${target.name} [${target.crawl_mode}] ${target.url}`)
+  console.log(`\n→ ${target.name} [${target.crawl_mode}] ${target.url} (meta: ${target.max_pages} novos)`)
 
   try {
-    let items: ExtractedItem[] = []
-    let pagesVisited = collectPages(target)
-
-    if (target.crawl_mode === 'follow_links') {
-      const result = await crawlFollowLinks(target)
-      pagesVisited = result.pages
-      items = result.items
-    } else {
-      const html = await fetchHtml(target.url)
-      const $ = cheerio.load(html)
-      items = extractAll($, target.fields).map((row) => ({
-        pageUrl: target.url,
-        name: row.name,
-        value: row.value,
-      }))
-    }
+    const latestValues = await fetchLatestItemValues(target.id)
+    const { pages, items } = await collectNewItems(target, latestValues)
 
     await notifyApiSuccess({
       runId: randomUUID(),
@@ -90,7 +36,7 @@ async function crawlTarget(target: CrawlTarget) {
       items,
     })
 
-    console.log(`  ✓ ${items.length} campos em ${pagesVisited.length} página(s)`)
+    console.log(`  ✓ ${items.length} novo(s) em ${pages.length} página(s) visitada(s)`)
     for (const item of items.slice(0, 5)) {
       console.log(`    [${item.name}] ${item.value.slice(0, 60)}`)
     }
@@ -115,7 +61,6 @@ async function crawlTarget(target: CrawlTarget) {
     }
 
     await notifyApiFailure(payload)
-    await notifyN8nFailure({ ...payload, html })
     console.error(`  ✗ ${message}`)
   }
 }

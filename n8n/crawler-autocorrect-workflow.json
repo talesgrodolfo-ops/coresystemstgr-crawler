@@ -1,0 +1,416 @@
+{
+  "name": "CoreSystemsTGR - Crawler Autocorretor",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Configuração (obrigatório)\n\n1. Abra o node **Config** e preencha:\n   - `apiUrl` → `https://coresystemstgr-api.talesgrodolfo.workers.dev`\n   - `agentToken` → token `cst_...` (Settings do dashboard, scopes: read + write)\n\n2. No node **Sugerir Seletores (OpenAI)** → vincule credencial **OpenAI**.\n\n3. Ative o workflow e copie a **Production URL** do webhook → **Settings → Integração N8N** no dashboard.\n\n4. (Opcional) Node **Notificar** — configure Telegram/WhatsApp/Slack.",
+        "height": 320,
+        "width": 420
+      },
+      "id": "note-setup",
+      "name": "Como configurar",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-80, 80]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "crawler-autocorrect",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-falha",
+      "name": "Webhook Falha Crawler",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "crawler-autocorrect"
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json;\nconst body = raw.body ?? raw;\n\nreturn [{\n  json: {\n    failureId: body.failureId ?? null,\n    targetId: body.targetId ?? null,\n    targetName: body.targetName ?? 'desconhecido',\n    url: body.url ?? '',\n    errorMessage: body.errorMessage ?? '',\n    selector: body.selector ?? null,\n    htmlPreview: (body.htmlPreview ?? body.htmlSnippet ?? '').slice(0, 12000),\n    conversationContactId: body.conversationContactId ?? body.conversationId ?? body.contactId ?? null,\n    promptSuggestion: body.promptSuggestion ?? ''\n  }\n}];"
+      },
+      "id": "extrair-payload",
+      "name": "Extrair Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-target",
+              "leftValue": "={{ $json.targetId }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-target",
+      "name": "Tem targetId?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "api-url",
+              "name": "apiUrl",
+              "value": "https://coresystemstgr-api.talesgrodolfo.workers.dev",
+              "type": "string"
+            },
+            {
+              "id": "agent-token",
+              "name": "agentToken",
+              "value": "COLE_SEU_TOKEN_CST_AQUI",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "config",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [900, 220]
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Config').item.json.apiUrl }}/api/agent/targets/{{ $('Extrair Payload').item.json.targetId }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Config').item.json.agentToken }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "buscar-target",
+      "name": "Buscar Target",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 220],
+      "notesInFlow": true,
+      "notes": "GET target atual"
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "complete",
+        "chatModel": "gpt-4o-mini",
+        "prompt": {
+          "messages": [
+            {
+              "role": "system",
+              "content": "Você corrige seletores CSS de crawlers Cheerio. Responda APENAS JSON válido, sem markdown, no formato: {\"reason\":\"...\",\"fields\":[{\"name\":\"...\",\"selector\":\"...\",\"attribute\":\"text\",\"fallbacks\":[\"...\"]}]}. Mantenha os mesmos nomes de campo (name). Use seletores CSS simples e estáveis. Inclua 1-2 fallbacks por campo."
+            },
+            {
+              "content": "=Target: {{ $('Extrair Payload').item.json.targetName }} ({{ $('Extrair Payload').item.json.targetId }})\nURL: {{ $('Extrair Payload').item.json.url }}\nErro: {{ $('Extrair Payload').item.json.errorMessage }}\nSeletor que falhou: {{ $('Extrair Payload').item.json.selector }}\n\nCampos atuais:\n{{ JSON.stringify($('Buscar Target').item.json.target.fields, null, 2) }}\n\nHTML (trecho):\n{{ $('Extrair Payload').item.json.htmlPreview }}"
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.2,
+          "maxTokens": 1200
+        }
+      },
+      "id": "openai-sugerir",
+      "name": "Sugerir Seletores (OpenAI)",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1.1,
+      "position": [1340, 220],
+      "credentials": {
+        "openAiApi": {
+          "id": "CONFIGURE_OPENAI_CREDENTIAL",
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const target = $('Buscar Target').first().json.target;\nconst failure = $('Extrair Payload').first().json;\nconst aiItem = $input.first().json;\n\nlet content = aiItem.message?.content\n  ?? aiItem.text\n  ?? aiItem.choices?.[0]?.message?.content\n  ?? '';\n\ncontent = String(content).replace(/```json\\s*/gi, '').replace(/```\\s*/g, '').trim();\n\nlet parsed;\ntry {\n  parsed = JSON.parse(content);\n} catch (e) {\n  throw new Error('OpenAI não retornou JSON válido: ' + content.slice(0, 500));\n}\n\nif (!Array.isArray(parsed.fields) || !parsed.fields.length) {\n  throw new Error('JSON sem array fields');\n}\n\nreturn [{\n  json: {\n    id: target.id,\n    name: target.name,\n    url: target.url,\n    enabled: target.enabled,\n    crawl_mode: target.crawl_mode,\n    allowed_url_patterns: target.allowed_url_patterns,\n    stop_url_patterns: target.stop_url_patterns,\n    max_pages: target.max_pages,\n    max_depth: target.max_depth,\n    fields: parsed.fields,\n    fixReason: parsed.reason ?? 'Correção automática via N8N',\n    failureId: failure.failureId,\n    targetName: failure.targetName,\n    oldSelector: failure.selector,\n    conversationContactId: failure.conversationContactId\n  }\n}];"
+      },
+      "id": "montar-target",
+      "name": "Montar Target Corrigido",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 220]
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "={{ $('Config').item.json.apiUrl }}/api/agent/targets/{{ $json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Config').item.json.agentToken }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  id: $json.id,\n  name: $json.name,\n  url: $json.url,\n  enabled: $json.enabled,\n  crawl_mode: $json.crawl_mode,\n  allowed_url_patterns: $json.allowed_url_patterns,\n  stop_url_patterns: $json.stop_url_patterns,\n  max_pages: $json.max_pages,\n  max_depth: $json.max_depth,\n  fields: $json.fields\n} }}",
+        "options": {}
+      },
+      "id": "salvar-target",
+      "name": "Salvar Target (PUT)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1780, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').item.json.apiUrl }}/api/agent/crawl/{{ $('Montar Target Corrigido').item.json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Config').item.json.agentToken }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "disparar-crawl",
+      "name": "Solicitar Re-crawl",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2000, 220],
+      "notesInFlow": true,
+      "notes": "API só enfileira — rode pnpm crawl no cron ou adicione Execute Command"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "status",
+              "name": "status",
+              "value": "autocorrect_ok",
+              "type": "string"
+            },
+            {
+              "id": "target",
+              "name": "targetName",
+              "value": "={{ $('Montar Target Corrigido').item.json.targetName }}",
+              "type": "string"
+            },
+            {
+              "id": "reason",
+              "name": "fixReason",
+              "value": "={{ $('Montar Target Corrigido').item.json.fixReason }}",
+              "type": "string"
+            },
+            {
+              "id": "fields",
+              "name": "newFields",
+              "value": "={{ JSON.stringify($('Montar Target Corrigido').item.json.fields) }}",
+              "type": "string"
+            },
+            {
+              "id": "contact",
+              "name": "conversationContactId",
+              "value": "={{ $('Montar Target Corrigido').item.json.conversationContactId }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "resumo",
+      "name": "Resumo Correção",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [2220, 220]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "skip",
+              "name": "status",
+              "value": "skipped_no_target_id",
+              "type": "string"
+            },
+            {
+              "id": "payload",
+              "name": "payload",
+              "value": "={{ JSON.stringify($json) }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "skip-sem-target",
+      "name": "Ignorar (sem targetId)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [900, 420]
+    },
+    {
+      "parameters": {
+        "content": "## Após importar\n\n**Opcional:** conecte **Resumo Correção** → seu node de WhatsApp/Telegram/Email usando `conversationContactId` e `fixReason`.\n\n**Re-crawl real:** adicione um node **Execute Command** ou **Schedule** que rode `pnpm crawl --target=<id>` no servidor onde o crawler está instalado.",
+        "height": 200,
+        "width": 380
+      },
+      "id": "note-pos",
+      "name": "Próximos passos",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [2180, 40]
+    }
+  ],
+  "connections": {
+    "Webhook Falha Crawler": {
+      "main": [
+        [
+          {
+            "node": "Extrair Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extrair Payload": {
+      "main": [
+        [
+          {
+            "node": "Tem targetId?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tem targetId?": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ignorar (sem targetId)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Buscar Target",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Buscar Target": {
+      "main": [
+        [
+          {
+            "node": "Sugerir Seletores (OpenAI)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sugerir Seletores (OpenAI)": {
+      "main": [
+        [
+          {
+            "node": "Montar Target Corrigido",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Montar Target Corrigido": {
+      "main": [
+        [
+          {
+            "node": "Salvar Target (PUT)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Salvar Target (PUT)": {
+      "main": [
+        [
+          {
+            "node": "Solicitar Re-crawl",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Solicitar Re-crawl": {
+      "main": [
+        [
+          {
+            "node": "Resumo Correção",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

@@ -73,4 +73,8 @@ Quando um seletor quebrar:
 
 ## N8N
 
-Importe `n8n/crawler-failure-workflow.json` e configure `N8N_FAILURE_WEBHOOK` no `.env`.
+Importe `n8n/crawler-telegram-n8n-workflow.json` (Telegram + aprovação + autocorreção no N8N).
+
+Guia: [n8n/TELEGRAM.md](./n8n/TELEGRAM.md) · [n8n/README.md](./n8n/README.md)
+
+No dashboard: **Settings → Integração N8N** → URL do webhook + ID conversa/contato.

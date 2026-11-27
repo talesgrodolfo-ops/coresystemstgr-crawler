@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../api'
+import ChatMarkdown from '../components/ChatMarkdown'
+import { useChatSession } from '../hooks/useChatSession'
+import { formatSessionRemaining } from '../session'
 
 type Msg = { role: 'user' | 'assistant'; content: string }
 
@@ -20,6 +23,8 @@ export default function ChatPage() {
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [mode, setMode] = useState<string | null>(null)
+  const { remainingMs } = useChatSession()
   const bottomRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -37,6 +42,7 @@ export default function ChatPage() {
     try {
       const history = messages.slice(-10)
       const res = await api.chat(msg, history)
+      setMode(res.mode)
       setMessages((m) => [...m, { role: 'assistant', content: res.reply }])
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Erro ao enviar')
@@ -49,7 +55,16 @@ export default function ChatPage() {
     <div className="chat-page">
       <header className="page-header">
         <h2>Assistente IA</h2>
-        <p className="muted">Chat com contexto das falhas e targets — sem precisar de token Cursor</p>
+        <p className="muted">
+          Chat com contexto das falhas e targets — sessão de 1h30
+          <span className="chat-mode"> · expira em {formatSessionRemaining(remainingMs)}</span>
+          {mode && (
+            <span className="chat-mode">
+              {' '}
+              · motor: {mode === 'workers-ai' ? 'Cloudflare AI' : mode === 'openai' ? 'OpenAI' : 'modo básico'}
+            </span>
+          )}
+        </p>
       </header>
 
       {error && <div className="alert">{error}</div>}
@@ -59,7 +74,9 @@ export default function ChatPage() {
           {messages.map((m, i) => (
             <div key={i} className={`chat-bubble ${m.role}`}>
               <span className="chat-role">{m.role === 'user' ? 'Você' : 'Assistente'}</span>
-              <div className="chat-text">{m.content}</div>
+              <div className="chat-text">
+                {m.role === 'assistant' ? <ChatMarkdown content={m.content} /> : m.content}
+              </div>
             </div>
           ))}
           {loading && (

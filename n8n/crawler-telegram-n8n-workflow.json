@@ -1,0 +1,316 @@
+{
+  "name": "CoreSystemsTGR - Telegram + Autocorretor (N8N)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Tudo no N8N\n\n1. **Config** (ambos os ramos): `apiUrl`, `agentToken` (cst_...), `telegramChatId`\n2. **Telegram** nodes: credencial **Telegram API** (@BotFather)\n3. Dashboard → Settings → URL do webhook = Production URL do node **Webhook Falha**\n4. Limites: Settings → Limites de autocorreção\n\n**Fluxo:** falha → Telegram com botões → usuário aprova → API autocorrige (com rate limit)",
+        "height": 280,
+        "width": 400
+      },
+      "id": "note",
+      "name": "Leia primeiro",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-80, 60]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "crawler-failure",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-falha",
+      "name": "Webhook Falha",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 180],
+      "webhookId": "crawler-failure-n8n"
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json;\nconst body = raw.body ?? raw;\nreturn [{\n  json: {\n    failureId: body.failureId,\n    targetId: body.targetId,\n    targetName: body.targetName ?? 'desconhecido',\n    url: body.url ?? '',\n    errorMessage: body.errorMessage ?? '',\n    chatId: String(body.conversationContactId ?? body.conversationId ?? body.contactId ?? '').trim()\n  }\n}];"
+      },
+      "id": "extrair-falha",
+      "name": "Extrair Falha",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 180]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "a", "name": "apiUrl", "value": "https://coresystemstgr-api.talesgrodolfo.workers.dev", "type": "string" },
+            { "id": "b", "name": "agentToken", "value": "COLE_SEU_TOKEN_CST_AQUI", "type": "string" },
+            { "id": "c", "name": "telegramChatId", "value": "COLE_SEU_CHAT_ID", "type": "string" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "config",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [640, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "const f = $('Extrair Falha').first().json;\nconst c = $('Config').first().json;\nconst chatId = f.chatId || c.telegramChatId;\nif (!chatId) throw new Error('Defina telegramChatId no Config ou no dashboard');\nreturn [{\n  json: {\n    chatId,\n    text: `🚨 Falha no crawler\\n\\nTarget: ${f.targetName}\\nErro: ${f.errorMessage}\\nURL: ${f.url}\\n\\nDeseja que a IA corrija? Responda SIM ou use o botão.`,\n    callbackApprove: `ac:${f.targetId}:${f.failureId}`,\n    callbackDismiss: `no:${f.failureId}`\n  }\n}];"
+      },
+      "id": "msg-falha",
+      "name": "Montar Msg Falha",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 180]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $credentials.accessToken }}/sendMessage",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "telegramApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  chat_id: $json.chatId,\n  text: $json.text,\n  reply_markup: {\n    inline_keyboard: [[\n      { text: '✅ Pode corrigir', callback_data: $json.callbackApprove },\n      { text: '❌ Não', callback_data: $json.callbackDismiss }\n    ]]\n  }\n} }}",
+        "options": {}
+      },
+      "id": "telegram-enviar",
+      "name": "Telegram Enviar Falha",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1080, 180],
+      "credentials": { "telegramApi": { "id": "TELEGRAM_CRED", "name": "Telegram account" } }
+    },
+    {
+      "parameters": { "updates": ["callback_query", "message"], "additionalFields": {} },
+      "id": "telegram-trigger",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.1,
+      "position": [200, 480],
+      "credentials": { "telegramApi": { "id": "TELEGRAM_CRED", "name": "Telegram account" } }
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "a", "name": "apiUrl", "value": "https://coresystemstgr-api.talesgrodolfo.workers.dev", "type": "string" },
+            { "id": "b", "name": "agentToken", "value": "COLE_SEU_TOKEN_CST_AQUI", "type": "string" },
+            { "id": "c", "name": "telegramChatId", "value": "COLE_SEU_CHAT_ID", "type": "string" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "config-tg",
+      "name": "Config Telegram",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [420, 480]
+    },
+    {
+      "parameters": {
+        "jsCode": "const u = $('Telegram Trigger').first().json;\nif (u.callback_query) {\n  const data = u.callback_query.data || '';\n  const chatId = u.callback_query.message?.chat?.id;\n  const callbackQueryId = u.callback_query.id;\n  if (data.startsWith('no:')) return [{ json: { flow: 'dismiss', chatId, callbackQueryId } }];\n  if (data.startsWith('ac:')) {\n    const [, targetId, failureId] = data.split(':');\n    return [{ json: { flow: 'approve', chatId, callbackQueryId, targetId, failureId } }];\n  }\n}\nconst text = (u.message?.text || '').trim().toLowerCase();\nconst chatId = u.message?.chat?.id;\nif (chatId && /^(sim|s|yes|pode|pode corrigir|corrige|corrigir)$/.test(text)) {\n  return [{ json: { flow: 'approve_text', chatId } }];\n}\nreturn [{ json: { flow: 'ignore' } }];"
+      },
+      "id": "interpretar",
+      "name": "Interpretar Resposta",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [640, 480]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": { "conditions": [{ "leftValue": "={{ $json.flow }}", "rightValue": "approve", "operator": { "type": "string", "operation": "equals" } }], "combinator": "and" },
+              "renameOutput": true,
+              "outputKey": "botao"
+            },
+            {
+              "conditions": { "conditions": [{ "leftValue": "={{ $json.flow }}", "rightValue": "approve_text", "operator": { "type": "string", "operation": "equals" } }], "combinator": "and" },
+              "renameOutput": true,
+              "outputKey": "texto"
+            },
+            {
+              "conditions": { "conditions": [{ "leftValue": "={{ $json.flow }}", "rightValue": "dismiss", "operator": { "type": "string", "operation": "equals" } }], "combinator": "and" },
+              "renameOutput": true,
+              "outputKey": "nao"
+            }
+          ]
+        },
+        "options": { "fallbackOutput": "extra" }
+      },
+      "id": "switch",
+      "name": "Switch",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [860, 480]
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Config Telegram').item.json.apiUrl }}/api/agent/failures?limit=3",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [{ "name": "Authorization", "value": "=Bearer {{ $('Config Telegram').item.json.agentToken }}" }] },
+        "options": {}
+      },
+      "id": "get-failures",
+      "name": "GET Falhas",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1080, 600]
+    },
+    {
+      "parameters": {
+        "jsCode": "const chatId = $('Interpretar Resposta').first().json.chatId;\nconst failures = $input.first().json.failures ?? [];\nif (!failures.length) throw new Error('Sem falhas recentes');\nconst f = failures[0];\nreturn [{ json: { flow: 'approve', chatId, targetId: f.target_id, failureId: f.id } }];"
+      },
+      "id": "resolver-texto",
+      "name": "Resolver Texto",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 600]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nreturn [{ json: item }];"
+      },
+      "id": "aprovação",
+      "name": "Aprovação",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1520, 480]
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Config Telegram').item.json.apiUrl }}/api/agent/autocorrect/{{ $json.targetId }}/status",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [{ "name": "Authorization", "value": "=Bearer {{ $('Config Telegram').item.json.agentToken }}" }] },
+        "options": {}
+      },
+      "id": "rate-status",
+      "name": "Rate Limit Status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1740, 480]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [{ "leftValue": "={{ $json.allowed }}", "rightValue": true, "operator": { "type": "boolean", "operation": "true" } }],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-rate",
+      "name": "Pode corrigir?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1960, 480]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config Telegram').item.json.apiUrl }}/api/agent/autocorrect/{{ $('Aprovação').item.json.targetId }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $('Config Telegram').item.json.agentToken }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { failureId: $('Aprovação').item.json.failureId } }}",
+        "options": {}
+      },
+      "id": "autocorrect",
+      "name": "POST Autocorrect",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2180, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "const a = $('Aprovação').first().json;\nconst r = $input.first().json;\nlet text = '';\nif (r.ok) {\n  const fields = (r.target?.fields ?? []).map(f => `• ${f.name}: ${f.selector}`).join('\\n');\n  text = `✅ Correção aplicada\\n${r.reason}\\n\\n${fields}`;\n} else {\n  text = `❌ Erro: ${r.error ?? JSON.stringify(r)}`;\n}\nreturn [{ json: { chatId: a.chatId, text, callbackQueryId: a.callbackQueryId } }];"
+      },
+      "id": "resp-ok",
+      "name": "Resposta OK",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2400, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "const a = $('Aprovação').first().json;\nreturn [{ json: { chatId: a.chatId, text: '⏳ Limite de autocorreções atingido. Aguarde ~1h.', callbackQueryId: a.callbackQueryId } }];"
+      },
+      "id": "resp-limite",
+      "name": "Resposta Limite",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2180, 580]
+    },
+    {
+      "parameters": {
+        "jsCode": "const a = $('Interpretar Resposta').first().json;\nreturn [{ json: { chatId: a.chatId, text: 'Ok, correção cancelada.', callbackQueryId: a.callbackQueryId } }];"
+      },
+      "id": "resp-nao",
+      "name": "Resposta Não",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, 760]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $credentials.accessToken }}/sendMessage",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "telegramApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { chat_id: $json.chatId, text: $json.text } }}",
+        "options": {}
+      },
+      "id": "telegram-responder",
+      "name": "Telegram Responder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2620, 520],
+      "credentials": { "telegramApi": { "id": "TELEGRAM_CRED", "name": "Telegram account" } }
+    }
+  ],
+  "connections": {
+    "Webhook Falha": { "main": [[{ "node": "Extrair Falha", "type": "main", "index": 0 }]] },
+    "Extrair Falha": { "main": [[{ "node": "Config", "type": "main", "index": 0 }]] },
+    "Config": { "main": [[{ "node": "Montar Msg Falha", "type": "main", "index": 0 }]] },
+    "Montar Msg Falha": { "main": [[{ "node": "Telegram Enviar Falha", "type": "main", "index": 0 }]] },
+    "Telegram Trigger": { "main": [[{ "node": "Config Telegram", "type": "main", "index": 0 }]] },
+    "Config Telegram": { "main": [[{ "node": "Interpretar Resposta", "type": "main", "index": 0 }]] },
+    "Interpretar Resposta": { "main": [[{ "node": "Switch", "type": "main", "index": 0 }]] },
+    "Switch": {
+      "main": [
+        [{ "node": "Aprovação", "type": "main", "index": 0 }],
+        [{ "node": "GET Falhas", "type": "main", "index": 0 }],
+        [{ "node": "Resposta Não", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "GET Falhas": { "main": [[{ "node": "Resolver Texto", "type": "main", "index": 0 }]] },
+    "Resolver Texto": { "main": [[{ "node": "Aprovação", "type": "main", "index": 0 }]] },
+    "Aprovação": { "main": [[{ "node": "Rate Limit Status", "type": "main", "index": 0 }]] },
+    "Rate Limit Status": { "main": [[{ "node": "Pode corrigir?", "type": "main", "index": 0 }]] },
+    "Pode corrigir?": {
+      "main": [
+        [{ "node": "POST Autocorrect", "type": "main", "index": 0 }],
+        [{ "node": "Resposta Limite", "type": "main", "index": 0 }]
+      ]
+    },
+    "POST Autocorrect": { "main": [[{ "node": "Resposta OK", "type": "main", "index": 0 }]] },
+    "Resposta OK": { "main": [[{ "node": "Telegram Responder", "type": "main", "index": 0 }]] },
+    "Resposta Limite": { "main": [[{ "node": "Telegram Responder", "type": "main", "index": 0 }]] },
+    "Resposta Não": { "main": [[{ "node": "Telegram Responder", "type": "main", "index": 0 }]] }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": []
+}

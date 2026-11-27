@@ -1,17 +1,38 @@
 import type { ApiTokenMeta, CrawlFailure, CrawlItem, CrawlRun, CrawlTarget } from './types'
+import { clearChatSession, startChatSession } from './session'
 
-const PRODUCTION_API = 'https://coresystemstgr-api.talesgrodolfo.workers.dev'
+const PRODUCTION_API = 'https://api.coresystemstgr.com'
 
 function resolveApiUrl(): string {
   const fromEnv = import.meta.env.VITE_API_URL?.trim()
   if (fromEnv) return fromEnv
-  if (typeof window !== 'undefined' && window.location.hostname.endsWith('.pages.dev')) {
-    return PRODUCTION_API
+  if (typeof window !== 'undefined') {
+    const host = window.location.hostname
+    if (host === 'monitor.coresystemstgr.com' || host.endsWith('.pages.dev')) {
+      return PRODUCTION_API
+    }
   }
   return ''
 }
 
 const API_URL = resolveApiUrl()
+
+export class AuthError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'AuthError'
+  }
+}
+
+let onUnauthorized: (() => void) | null = null
+
+export function setOnUnauthorized(handler: (() => void) | null) {
+  onUnauthorized = handler
+}
+
+export function getApiUrl() {
+  return API_URL
+}
 
 export function getAdminKey() {
   return localStorage.getItem('cst_admin_key') ?? import.meta.env.VITE_ADMIN_KEY ?? ''
@@ -19,6 +40,12 @@ export function getAdminKey() {
 
 export function setAdminKey(key: string) {
   localStorage.setItem('cst_admin_key', key)
+  startChatSession()
+}
+
+export function clearAdminKey() {
+  localStorage.removeItem('cst_admin_key')
+  clearChatSession()
 }
 
 function headers(): HeadersInit {
@@ -41,12 +68,35 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       const err = JSON.parse(text) as { error?: string }
       if (err.error) msg = err.error
     } catch { /* corpo não é JSON */ }
+    if (res.status === 401) {
+      onUnauthorized?.()
+      throw new AuthError(msg)
+    }
     throw new Error(msg)
   }
   if (text.trimStart().startsWith('<')) {
     throw new Error('A API retornou HTML em vez de JSON. Verifique VITE_API_URL no Cloudflare Pages.')
   }
   return JSON.parse(text) as T
+}
+
+/** Valida ADMIN_KEY contra a API (sem salvar no storage). */
+export async function checkAdminKey(key: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!key.trim()) return { ok: false, error: 'Informe a chave de administrador.' }
+  if (!API_URL) return { ok: false, error: 'API não configurada no dashboard.' }
+  const res = await fetch(`${API_URL}/api/admin/stats`, {
+    headers: { 'Content-Type': 'application/json', 'x-admin-key': key.trim() },
+  })
+  if (res.status === 401) return { ok: false, error: 'Chave inválida ou não autorizada.' }
+  if (!res.ok) return { ok: false, error: `Não foi possível validar (HTTP ${res.status}).` }
+  return { ok: true }
+}
+
+export async function validateCurrentSession(): Promise<boolean> {
+  const key = getAdminKey()
+  if (!key) return false
+  const result = await checkAdminKey(key)
+  return result.ok
 }
 
 export const api = {
@@ -79,4 +129,18 @@ export const api = {
       '/api/admin/chat',
       { method: 'POST', body: JSON.stringify({ message, history }) }
     ),
+  n8nIntegration: () =>
+    request<{ integration: { webhookUrl: string; conversationContactId: string } }>('/api/admin/integrations/n8n'),
+  saveN8nIntegration: (integration: { webhookUrl: string; conversationContactId: string }) =>
+    request<{ integration: { webhookUrl: string; conversationContactId: string } }>('/api/admin/integrations/n8n', {
+      method: 'PUT',
+      body: JSON.stringify(integration),
+    }),
+  rateLimitConfig: () =>
+    request<{ config: { perTargetPerHour: number; globalPerHour: number } }>('/api/admin/integrations/rate-limit'),
+  saveRateLimitConfig: (config: { perTargetPerHour: number; globalPerHour: number }) =>
+    request<{ config: { perTargetPerHour: number; globalPerHour: number } }>('/api/admin/integrations/rate-limit', {
+      method: 'PUT',
+      body: JSON.stringify(config),
+    }),
 }

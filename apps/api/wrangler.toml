@@ -1,19 +1,32 @@
 name = "coresystemstgr-api"
 main = "src/worker.ts"
 compatibility_date = "2024-11-12"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[triggers]
+crons = ["*/10 * * * *"]
 
 [[d1_databases]]
 binding = "DB"
 database_name = "crawler-hub"
 database_id = "b291568c-be2a-4779-affa-d0fdc5237d7b"
 
+[ai]
+binding = "AI"
+
 [vars]
 CORS_ORIGIN = "http://localhost:5173,https://monitor.coresystemstgr.com,https://coresystemstgr-crawler.pages.dev"
 
-# Domínio customizado (configure DNS na Cloudflare antes)
-# routes = [{ pattern = "api.coresystemstgr.com", custom_domain = true }]
+# Domínio customizado (DNS gerenciado pela Cloudflare)
+[[routes]]
+pattern = "api.coresystemstgr.com"
+custom_domain = true
 
 # Secrets (wrangler secret put — nunca commitar):
 # ADMIN_KEY
 # N8N_FAILURE_WEBHOOK
+# N8N_CONVERSATION_CONTACT_ID
+# TELEGRAM_BOT_TOKEN
+# TELEGRAM_WEBHOOK_SECRET
 # OPENAI_API_KEY

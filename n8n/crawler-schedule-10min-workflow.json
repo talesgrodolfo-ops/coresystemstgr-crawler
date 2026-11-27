@@ -1,0 +1,110 @@
+{
+  "name": "CoreSystemsTGR - Crawler a cada 10 min",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Agendamento — a cada 10 minutos\n\n1. Abra **Config** e ajuste:\n   - `projectPath` → pasta do repo no servidor\n   - `apiUrl` → `https://api.coresystemstgr.com`\n   - `apiKey` → mesma **ADMIN_KEY** do Worker\n\n2. Node **Executar Crawl** precisa rodar num N8N **self-hosted** (Execute Command).\n\n3. **Ative** o workflow.\n\nAlternativa Windows: `scripts/register-schedule-10min.ps1`",
+        "height": 260,
+        "width": 420
+      },
+      "id": "note",
+      "name": "Leia primeiro",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-40, 40]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 10
+            }
+          ]
+        }
+      },
+      "id": "schedule",
+      "name": "A cada 10 minutos",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a",
+              "name": "projectPath",
+              "value": "C:\\Users\\nitae\\Downloads\\Projetos\\coresystemstgr-crawler",
+              "type": "string"
+            },
+            {
+              "id": "b",
+              "name": "apiUrl",
+              "value": "https://api.coresystemstgr.com",
+              "type": "string"
+            },
+            {
+              "id": "c",
+              "name": "apiKey",
+              "value": "COLE_A_ADMIN_KEY_AQUI",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "config",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "command": "=cd /d \"{{ $json.projectPath }}\" && set API_URL={{ $json.apiUrl }}&& set API_KEY={{ $json.apiKey }}&& pnpm crawl"
+      },
+      "id": "exec",
+      "name": "Executar Crawl",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [640, 300]
+    }
+  ],
+  "connections": {
+    "A cada 10 minutos": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Executar Crawl",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 1,
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

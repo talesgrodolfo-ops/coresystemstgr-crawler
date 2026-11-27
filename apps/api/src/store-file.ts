@@ -2,8 +2,17 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { defaultCrawlSchedule } from './crawl-schedule.js'
+import { filterChangedItems, itemKey } from './dedupe-items.js'
 import type { Store } from './store-interface.js'
-import type { ApiToken, CrawlTarget, StoreData } from './types.js'
+import type {
+  ApiToken,
+  CrawlTarget,
+  N8nIntegrationConfig,
+  RateLimitConfig,
+  StoreData,
+  TelegramPending,
+} from './types.js'
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const dbPath = resolve(rootDir, 'data', 'store.json')
@@ -14,7 +23,18 @@ function hashToken(token: string) {
 }
 
 function empty(): StoreData {
-  return { targets: [], runs: [], items: [], failures: [], tokens: [] }
+  return {
+    targets: [],
+    runs: [],
+    items: [],
+    failures: [],
+    tokens: [],
+    n8n: { webhookUrl: '', conversationContactId: '' },
+    rateLimit: { perTargetPerHour: 3, globalPerHour: 10 },
+    rateLimitEvents: [],
+    telegramPending: [],
+    crawlSchedule: defaultCrawlSchedule(),
+  }
 }
 
 function migrateLegacy(data: StoreData): StoreData {
@@ -50,6 +70,11 @@ function load(): StoreData {
   const data = JSON.parse(readFileSync(dbPath, 'utf-8')) as StoreData
   if (!data.tokens) data.tokens = []
   if (!data.targets) data.targets = []
+  if (!data.n8n) data.n8n = { webhookUrl: '', conversationContactId: '' }
+  if (!data.rateLimit) data.rateLimit = { perTargetPerHour: 3, globalPerHour: 10 }
+  if (!data.rateLimitEvents) data.rateLimitEvents = []
+  if (!data.telegramPending) data.telegramPending = []
+  if (!data.crawlSchedule) data.crawlSchedule = defaultCrawlSchedule()
   return migrateLegacy(data)
 }
 
@@ -85,13 +110,35 @@ export function createFileStore(): Store {
       data.targets = data.targets.filter((t) => t.id !== id)
       save(data)
     },
+    async getLatestItemValues(targetId) {
+      const data = load()
+      const latestByKey = new Map<string, { at: string; value: string }>()
+      for (const item of data.items) {
+        const r = data.runs.find((runRow) => runRow.id === item.run_id)
+        if (!r || r.target_id !== targetId) continue
+        const key = itemKey(item.page_url, item.field_name)
+        const prev = latestByKey.get(key)
+        if (!prev || r.created_at > prev.at) {
+          latestByKey.set(key, { at: r.created_at, value: item.field_value })
+        }
+      }
+      return new Map([...latestByKey.entries()].map(([k, v]) => [k, v.value]))
+    },
     async addSuccess(run, items) {
       const data = load()
-      data.runs.unshift(run)
-      for (const item of items) {
+      const latestValues = await this.getLatestItemValues(run.target_id)
+      const { items: changed, skipped } = filterChangedItems(items, latestValues)
+
+      if (!changed.length) {
+        return { saved: false, itemsSaved: 0, itemsSkipped: skipped }
+      }
+
+      data.runs.unshift({ ...run, items_count: changed.length })
+      for (const item of changed) {
         data.items.push({ run_id: run.id, page_url: item.pageUrl, field_name: item.name, field_value: item.value })
       }
       save(data)
+      return { saved: true, itemsSaved: changed.length, itemsSkipped: skipped }
     },
     async addFailure(failure) {
       const data = load()
@@ -159,6 +206,68 @@ export function createFileStore(): Store {
       found.last_used_at = new Date().toISOString()
       save(data)
       return found
+    },
+    async getN8nIntegration() {
+      const data = load()
+      return data.n8n ?? { webhookUrl: '', conversationContactId: '' }
+    },
+    async setN8nIntegration(config: N8nIntegrationConfig) {
+      const data = load()
+      data.n8n = config
+      save(data)
+      return config
+    },
+    async getRateLimitConfig() {
+      return load().rateLimit ?? { perTargetPerHour: 3, globalPerHour: 10 }
+    },
+    async setRateLimitConfig(config: RateLimitConfig) {
+      const data = load()
+      data.rateLimit = config
+      save(data)
+      return config
+    },
+    async getCrawlSchedule() {
+      return load().crawlSchedule ?? defaultCrawlSchedule()
+    },
+    async setCrawlSchedule(schedule) {
+      const data = load()
+      data.crawlSchedule = { ...(data.crawlSchedule ?? defaultCrawlSchedule()), ...schedule }
+      save(data)
+      return data.crawlSchedule
+    },
+    async countRateLimitEvents(bucket, windowMs) {
+      const since = Date.now() - windowMs
+      return load().rateLimitEvents?.filter((e) => e.bucket === bucket && new Date(e.created_at).getTime() >= since).length ?? 0
+    },
+    async addRateLimitEvent(bucket) {
+      const data = load()
+      data.rateLimitEvents = data.rateLimitEvents ?? []
+      data.rateLimitEvents.push({ bucket, created_at: new Date().toISOString() })
+      if (data.rateLimitEvents.length > 5000) data.rateLimitEvents = data.rateLimitEvents.slice(-3000)
+      save(data)
+    },
+    async createTelegramPending(pending: TelegramPending) {
+      const data = load()
+      data.telegramPending = data.telegramPending ?? []
+      data.telegramPending.unshift(pending)
+      save(data)
+    },
+    async getLatestTelegramPending(chatId) {
+      const now = Date.now()
+      return (
+        load().telegramPending?.find(
+          (p) => p.chat_id === chatId && p.status === 'waiting' && new Date(p.expires_at).getTime() > now
+        ) ?? null
+      )
+    },
+    async resolveTelegramPending(chatId, targetId, failureId) {
+      const data = load()
+      for (const p of data.telegramPending ?? []) {
+        if (p.chat_id === chatId && p.target_id === targetId && p.failure_id === failureId) {
+          p.status = 'resolved'
+        }
+      }
+      save(data)
     },
   }
 }

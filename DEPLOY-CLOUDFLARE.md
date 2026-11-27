@@ -135,7 +135,7 @@ Workers → **Triggers** → **Custom domains** → `api.coresystemstgr.com`
 
 O crawler **não roda dentro do Worker** (precisa de Cheerio/Node). Use o N8N:
 
-1. **Schedule Trigger** — ex: a cada 1 hora
+1. **Schedule Trigger** — importe `n8n/crawler-schedule-10min-workflow.json` (a cada **10 min**) ou ajuste o intervalo
 2. **Execute Command** (se N8N estiver no seu PC/servidor):
 
 ```bash

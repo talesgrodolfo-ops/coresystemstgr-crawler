@@ -11,11 +11,11 @@ export const chatRequestSchema = z.object({
 })
 
 const SYSTEM = `Você é o assistente do CoreSystemsTGR Crawler Hub.
-Ajude o cliente a entender falhas de crawler, sugerir seletores CSS e próximos passos.
-Use APENAS o contexto JSON fornecido. Se faltar informação, diga o que precisa.
-Responda em português, de forma clara e objetiva.
-Quando sugerir seletor, informe o nome do campo e o seletor CSS exato.
-Não invente URLs ou targets que não estejam no contexto.`
+Ajude o cliente com crawlers: falhas, seletores CSS, targets e execuções.
+Use o contexto JSON fornecido. Responda em português, de forma natural e útil.
+Se o usuário cumprimentar, responda cordialmente e ofereça ajuda com crawlers.
+Quando sugerir seletor CSS, informe campo e seletor exatos.
+Não invente dados fora do contexto.`
 
 export async function buildChatContext(store: Store) {
   const [targets, failures, runs] = await Promise.all([
@@ -53,94 +53,157 @@ export async function buildChatContext(store: Store) {
   }
 }
 
-async function callOpenAI(apiKey: string, userMessage: string, history: { role: string; content: string }[], context: unknown) {
-  const messages = [
+type ChatMessage = { role: string; content: string }
+
+function buildMessages(userMessage: string, history: ChatMessage[], context: unknown): ChatMessage[] {
+  return [
     { role: 'system', content: SYSTEM },
-    { role: 'system', content: `Contexto atual:\n${JSON.stringify(context, null, 2)}` },
-    ...history.map((m) => ({ role: m.role, content: m.content })),
+    { role: 'system', content: `Contexto do sistema (JSON):\n${JSON.stringify(context)}` },
+    ...history,
     { role: 'user', content: userMessage },
   ]
+}
 
+async function callOpenAI(apiKey: string, messages: ChatMessage[]) {
   const res = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: 'gpt-4o-mini',
-      messages,
-      temperature: 0.3,
-      max_tokens: 1200,
-    }),
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify({ model: 'gpt-4o-mini', messages, temperature: 0.4, max_tokens: 1200 }),
   })
-
-  if (!res.ok) {
-    const err = await res.text()
-    throw new Error(`OpenAI erro ${res.status}: ${err.slice(0, 200)}`)
-  }
-
+  if (!res.ok) throw new Error(`OpenAI ${res.status}: ${(await res.text()).slice(0, 200)}`)
   const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
-  return data.choices?.[0]?.message?.content?.trim() ?? 'Sem resposta do modelo.'
+  return data.choices?.[0]?.message?.content?.trim() ?? 'Sem resposta.'
+}
+
+async function callWorkersAI(ai: Ai, messages: ChatMessage[]) {
+  const result = await ai.run('@cf/meta/llama-3.1-8b-instruct', { messages })
+  if (typeof result === 'string') return result
+  const obj = result as { response?: string }
+  return obj.response?.trim() ?? 'Sem resposta do modelo.'
 }
 
 function fallbackReply(message: string, context: Awaited<ReturnType<typeof buildChatContext>>) {
-  const lower = message.toLowerCase()
-  const last = context.recent_failures[0]
+  const lower = message.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')
+  const lastFailure = context.recent_failures[0]
+  const lastRun = context.recent_runs[0]
 
-  if (!context.recent_failures.length) {
-    return 'Não há falhas recentes no sistema. Cadastre um target em **Targets**, rode o crawler e volte aqui se algo quebrar.'
+  const greeting = /^(oi|ola|bom dia|boa tarde|boa noite|e ai|hey|hello|hi)\b/.test(lower)
+  if (greeting) {
+    const status = [
+      `Bom dia! Sou o assistente do Crawler Hub.`,
+      ``,
+      `**Resumo da sua conta:**`,
+      `- ${context.targets.length} target(s) cadastrado(s)`,
+      `- ${context.recent_runs.length} execução(ões) recente(s)`,
+      `- ${context.recent_failures.length} falha(s) registrada(s)`,
+      ``,
+      lastRun
+        ? `Última execução: **${lastRun.target_name}** — ${lastRun.status}, ${lastRun.items_count} itens.`
+        : `Ainda não há execuções. Cadastre um target e rode o crawler.`,
+      ``,
+      `Pergunte sobre erros, seletores ou targets. Para IA completa, configure **OPENAI_API_KEY** no Worker.`,
+    ]
+    return status.join('\n')
   }
 
-  if (lower.includes('falh') || lower.includes('erro') || lower.includes('últim') || lower.includes('ultim')) {
-    if (!last) return 'Nenhuma falha encontrada.'
+  if (/falh|erro|ultim|quebr|seletor|corrig/.test(lower)) {
+    if (!lastFailure) {
+      return [
+        `No momento **não há falhas** registradas — os crawlers estão OK.`,
+        ``,
+        `**Targets ativos:**`,
+        ...context.targets.map((t) => `- ${t.name}: ${t.url}`),
+        ``,
+        `Para testar uma falha: use um seletor CSS errado no target e rode \`pnpm crawl\`.`,
+      ].join('\n')
+    }
     return [
-      `**Última falha:** ${last.target_name}`,
-      `**URL:** ${last.url}`,
-      `**Erro:** ${last.error_message}`,
-      last.selector ? `**Seletor:** \`${last.selector}\`` : '',
-      '',
-      'Sugestão: abra **Targets**, edite os seletores/fallbacks deste target e rode `pnpm crawl` de novo.',
-      'Configure `OPENAI_API_KEY` no Worker para análise automática do HTML.',
+      `**Última falha:** ${lastFailure.target_name}`,
+      `**URL:** ${lastFailure.url}`,
+      `**Erro:** ${lastFailure.error_message}`,
+      lastFailure.selector ? `**Seletor:** \`${lastFailure.selector}\`` : '',
+      ``,
+      `**Próximo passo:** edite o target em **Targets**, ajuste seletores/fallbacks e rode o crawler de novo.`,
     ]
       .filter(Boolean)
       .join('\n')
   }
 
-  if (lower.includes('target') || lower.includes('crawler')) {
-    const list = context.targets.map((t) => `- **${t.name}** (\`${t.id}\`) — ${t.url}`).join('\n')
-    return `**Targets cadastrados:**\n${list || 'Nenhum.'}`
+  if (/target|crawler|lista|cadastr/.test(lower)) {
+    if (!context.targets.length) return 'Nenhum target cadastrado. Vá em **Targets** e adicione uma URL.'
+    return [
+      `**Targets (${context.targets.length}):**`,
+      ...context.targets.map(
+        (t) =>
+          `- **${t.name}** (\`${t.id}\`)\n  URL: ${t.url}\n  Campos: ${t.fields.map((f) => f.name).join(', ')}`
+      ),
+    ].join('\n')
+  }
+
+  if (/execu|result|rodou|extrai/.test(lower)) {
+    if (!context.recent_runs.length) return 'Nenhuma execução recente. Rode `pnpm crawl` no servidor.'
+    return [
+      `**Últimas execuções:**`,
+      ...context.recent_runs.slice(0, 5).map(
+        (r) => `- ${r.target_name}: ${r.status}, ${r.items_count} itens (${new Date(r.created_at).toLocaleString('pt-BR')})`
+      ),
+    ].join('\n')
   }
 
   return [
-    `Tenho contexto de **${context.recent_failures.length}** falha(s) e **${context.targets.length}** target(s).`,
-    'Pergunte por exemplo: "qual foi o último erro?" ou "o que fazer no target X?"',
-    '',
-    last ? `Última falha: **${last.target_name}** — ${last.error_message}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n')
+    `Entendi. Tenho contexto de **${context.targets.length}** target(s), **${context.recent_runs.length}** execução(ões) e **${context.recent_failures.length}** falha(s).`,
+    ``,
+    `Exemplos do que posso ajudar:`,
+    `- "Qual foi o último erro?"`,
+    `- "Liste os targets"`,
+    `- "Como corrigir o seletor?"`,
+    ``,
+    `_(Modo básico — adicione OPENAI_API_KEY no Wrangler para respostas com IA generativa.)_`,
+  ].join('\n')
 }
 
-export async function handleChat(store: Store, env: AppEnv, body: z.infer<typeof chatRequestSchema>) {
+export async function handleChat(
+  store: Store,
+  env: AppEnv,
+  body: z.infer<typeof chatRequestSchema>,
+  aiBinding?: Ai
+) {
   const context = await buildChatContext(store)
   const history = body.history ?? []
-  const openaiKey = (env as AppEnv & { OPENAI_API_KEY?: string }).OPENAI_API_KEY
+  const messages = buildMessages(body.message, history, context)
+  const openaiKey = env.OPENAI_API_KEY
 
   let reply: string
-  let mode: 'openai' | 'fallback' = 'fallback'
+  let mode: 'openai' | 'workers-ai' | 'fallback' = 'fallback'
 
   if (openaiKey) {
     try {
-      reply = await callOpenAI(openaiKey, body.message, history, context)
+      reply = await callOpenAI(openaiKey, messages)
       mode = 'openai'
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      reply = `${fallbackReply(body.message, context)}\n\n_(IA indisponível: ${msg})_`
+      return { reply, mode, context_summary: summarize(context) }
+    } catch {
+      /* tenta Workers AI */
     }
-  } else {
-    reply = fallbackReply(body.message, context)
   }
 
-  return { reply, mode, context_summary: { failures: context.recent_failures.length, targets: context.targets.length } }
+  if (aiBinding) {
+    try {
+      reply = await callWorkersAI(aiBinding, messages)
+      mode = 'workers-ai'
+      return { reply, mode, context_summary: summarize(context) }
+    } catch {
+      /* fallback */
+    }
+  }
+
+  reply = fallbackReply(body.message, context)
+  return { reply, mode, context_summary: summarize(context) }
+}
+
+function summarize(context: Awaited<ReturnType<typeof buildChatContext>>) {
+  return {
+    failures: context.recent_failures.length,
+    targets: context.targets.length,
+    runs: context.recent_runs.length,
+  }
 }
